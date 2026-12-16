@@ -25,7 +25,7 @@ export function CoinStats() {
       <h2 className="text-sm font-medium text-[#2c241c]">Backpack</h2>
       {coins.length === 0 ? (
         <Link href="/play/daily" className="mt-3 block text-sm leading-6 text-[#7d6b58]">
-          去玩每日挑战，赢取奖章
+          Play the Daily Challenge to win a coin.
         </Link>
       ) : (
         <div className="mt-4 flex flex-wrap items-end gap-3">
