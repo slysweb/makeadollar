@@ -4,8 +4,10 @@ import { useState } from "react";
 import Link from "next/link";
 import { motion, useReducedMotion } from "framer-motion";
 import type { GameMode } from "@/engine/types";
-import { formatDuration, shareMessage } from "@/lib/format";
-import { useCoinStats, type CoinReward } from "@/lib/stats";
+import { formatDuration, shareMessage, shareResult } from "@/lib/format";
+import type { DailyBest } from "@/lib/daily-results";
+import { useCoinStats } from "@/lib/stats";
+import type { GameTier } from "@/lib/tiers";
 import { DollarCoin } from "./DollarCoin";
 
 const SPARKS = [
@@ -22,10 +24,11 @@ export function VictoryOverlay({
   moves,
   elapsedMs,
   dateKey,
+  archived,
   justEarned,
-  title = "Make a Dollar",
   goalLabel = "$1.00",
   reward = "dollar",
+  dailyBest,
   onReplay,
   onNextPractice,
 }: {
@@ -33,10 +36,11 @@ export function VictoryOverlay({
   moves: number;
   elapsedMs: number;
   dateKey: string | null;
+  archived: boolean;
   justEarned: boolean;
-  title?: string;
   goalLabel?: string;
-  reward?: CoinReward;
+  reward?: GameTier;
+  dailyBest?: DailyBest;
   onReplay: () => void;
   onNextPractice?: () => void;
 }) {
@@ -47,17 +51,10 @@ export function VictoryOverlay({
   const rewardName =
     reward === "ten" ? "10-dollar coin" : reward === "hundred" ? "100-dollar coin" : "coin";
   const [shareState, setShareState] = useState<"idle" | "copied" | "manual">("idle");
-  const message = shareMessage({ mode, dateKey, moves, elapsedMs, title });
+  const result = shareResult({ mode, dateKey, moves, elapsedMs, tier: reward });
+  const message = shareMessage(result);
 
-  async function onShare() {
-    try {
-      if (navigator.share) {
-        await navigator.share({ title, text: message });
-        return;
-      }
-    } catch (error) {
-      if (error instanceof DOMException && error.name === "AbortError") return;
-    }
+  async function copyResult() {
     try {
       await navigator.clipboard.writeText(message);
       setShareState("copied");
@@ -66,9 +63,21 @@ export function VictoryOverlay({
     }
   }
 
+  async function onShare() {
+    try {
+      if (navigator.share && (!navigator.canShare || navigator.canShare(result))) {
+        await navigator.share(result);
+        return;
+      }
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") return;
+    }
+    await copyResult();
+  }
+
   return (
     <motion.div
-      className="absolute inset-0 z-30 flex items-center justify-center bg-[#f3ecdf]/88 px-5 backdrop-blur-[2px]"
+      className="absolute inset-0 z-30 flex overflow-y-auto bg-[#f3ecdf]/88 px-5 py-5 backdrop-blur-[2px]"
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       role="dialog"
@@ -76,7 +85,7 @@ export function VictoryOverlay({
       aria-labelledby="victory-title"
     >
       <motion.div
-        className="relative w-full max-w-sm overflow-hidden rounded-[1.8rem] border border-white/80 bg-[#fffaf3] px-6 pt-10 pb-6 text-center shadow-[0_20px_50px_rgba(90,60,20,0.12)]"
+        className="relative m-auto w-full max-w-sm overflow-hidden rounded-[1.8rem] border border-white/80 bg-[#fffaf3] px-6 pt-10 pb-6 text-center shadow-[0_20px_50px_rgba(90,60,20,0.12)]"
         initial={reduceMotion ? false : { y: 16, scale: 0.96, opacity: 0 }}
         animate={{ y: 0, scale: 1, opacity: 1 }}
         transition={{ type: "spring", stiffness: 280, damping: 24 }}
@@ -112,9 +121,9 @@ export function VictoryOverlay({
               : "You made a dollar"}
         </h2>
         <p className="mt-1 text-sm text-[#7d6b58]">Four tubes, exactly {goalLabel} each.</p>
-        {mode === "daily" ? (
+        {mode === "daily" && !archived && (justEarned || dailyBest) ? (
           <p className="mt-2 text-sm text-[#8c6424]">
-            {justEarned ? `${rewardName} earned · ` : ""}
+            {justEarned ? `${rewardName} earned · ` : "Daily reward claimed · "}
             {coins} {coins === 1 ? rewardName : `${rewardName}s`} won
           </p>
         ) : null}
@@ -128,16 +137,40 @@ export function VictoryOverlay({
             <dd className="mt-1 text-2xl font-medium tabular-nums">{formatDuration(elapsedMs)}</dd>
           </div>
         </dl>
+        {mode === "daily" && dailyBest ? (
+          <dl className="mt-3 grid grid-cols-2 gap-3 text-sm text-[#6b5846]">
+            <div>
+              <dt>{archived ? "Fewest moves" : "Fewest moves today"}</dt>
+              <dd className="font-semibold tabular-nums">{dailyBest.moves}</dd>
+            </div>
+            <div>
+              <dt>{archived ? "Fastest time" : "Fastest time today"}</dt>
+              <dd className="font-semibold tabular-nums">{formatDuration(dailyBest.elapsedMs)}</dd>
+            </div>
+          </dl>
+        ) : null}
         <div className="mt-6 flex flex-col gap-3">
-          <button
-            type="button"
-            onClick={() => void onShare()}
-            className="h-12 rounded-full border border-[#e6d8c4] bg-white text-sm font-medium"
-          >
-            {shareState === "copied" ? "Copied result" : "Share result"}
-          </button>
+          <div className={mode === "daily" ? "grid grid-cols-2 gap-2" : "grid"}>
+            <button
+              type="button"
+              onClick={() => void onShare()}
+              className="h-12 rounded-full border border-[#e6d8c4] bg-white text-sm font-medium"
+            >
+              {mode !== "daily" && shareState === "copied" ? "Copied result" : "Share result"}
+            </button>
+            {mode === "daily" ? (
+              <button
+                type="button"
+                onClick={() => void copyResult()}
+                className="h-12 rounded-full border border-[#e6d8c4] bg-white text-sm font-medium"
+                aria-live="polite"
+              >
+                {shareState === "copied" ? "Copied result" : "Copy result"}
+              </button>
+            ) : null}
+          </div>
           {shareState === "manual" ? (
-            <p className="text-xs leading-5 text-[#7d6b58] select-all">{message}</p>
+            <p className="text-xs leading-5 text-[#7d6b58] select-all whitespace-pre-wrap [overflow-wrap:anywhere]">{message}</p>
           ) : null}
           {mode === "daily" ? (
             <Link
@@ -156,7 +189,7 @@ export function VictoryOverlay({
             </button>
           )}
           <button type="button" onClick={onReplay} className="h-10 text-sm text-[#7d6b58]">
-            {mode === "daily" ? "Replay today" : "Replay puzzle"}
+            {mode === "daily" && !archived ? "Replay today" : "Replay puzzle"}
           </button>
           <Link href="/" className="h-10 text-sm text-[#7d6b58]">
             Home

@@ -1,10 +1,13 @@
 import { dateKeyFromDate, mulberry32, seedFromDate } from "./rng";
+import { HUNDRED_LEVELS, TEN_LEVELS } from "./advanced-levels";
+import { searchSolution } from "./solver";
 import {
   COIN_COUNT,
   TARGET_CENTS,
   TARGET_TUBE_COUNT,
   TUBE_CAPACITY,
   TUBE_COUNT,
+  isAdvancedBoardSize,
   type Coin,
   type Denomination,
   type GameMode,
@@ -22,33 +25,22 @@ const GROUP_TEMPLATES: readonly Denomination[][] = [
   [10, 20, 20, 50],
 ];
 
-/** The same groups in $10 units: 50¢, $1, $2, $2.50, and $5. */
-const TEN_TEMPLATES: readonly Denomination[][] = [
-  [250, 250, 250, 250],
-  [50, 200, 250, 500],
-  [100, 200, 200, 500],
-];
-
-/** The same groups in $100 units: $5, $10, $20, $25, and $50. */
-const HUNDRED_TEMPLATES: readonly Denomination[][] = [
-  [2500, 2500, 2500, 2500],
-  [500, 2000, 2500, 5000],
-  [1000, 2000, 2000, 5000],
-];
-
 export type Stake = "dollar" | "ten" | "hundred";
 
 function goal(state: { target?: number }): number {
   return state.target ?? TARGET_CENTS;
 }
 
-function stakeRules(stake: Stake = "dollar"): {
-  target: number;
-  templates: readonly Denomination[][];
-} {
-  if (stake === "ten") return { target: 1000, templates: TEN_TEMPLATES };
-  if (stake === "hundred") return { target: 10_000, templates: HUNDRED_TEMPLATES };
-  return { target: TARGET_CENTS, templates: GROUP_TEMPLATES };
+function stakeTarget(stake: Stake = "dollar"): number {
+  if (stake === "ten") return 1000;
+  if (stake === "hundred") return 10_000;
+  return TARGET_CENTS;
+}
+
+export function minimumMoveCount(state: GameState): number | null {
+  return isAdvancedBoardSize(state.target, state.initialTubes.length, state.initialTubes.flat().length) && state.solution.length > 0
+    ? state.solution.length
+    : null;
 }
 
 export function getTubeValue(tube: readonly { value: number }[]): number {
@@ -179,14 +171,6 @@ function serializeIds(tubes: readonly (readonly Coin[])[]): string {
   return tubes.map((tube) => tube.map((coin) => coin.id).join(",")).join("|");
 }
 
-function completeCount(tubes: readonly (readonly Coin[])[], target: number): number {
-  let count = 0;
-  for (const tube of tubes) {
-    if (isTubeComplete(tube, target)) count += 1;
-  }
-  return count;
-}
-
 function canPlace(
   tubes: readonly (readonly Coin[])[],
   from: number,
@@ -212,55 +196,38 @@ function placeCoin(tubes: readonly (readonly Coin[])[], from: number, to: number
   return next;
 }
 
-function tubeKey(tubes: readonly (readonly Coin[])[]): string {
-  return tubes.map((tube) => tube.map((coin) => coin.id).join(",")).join("|");
-}
-
-/**
- * Shortest first step toward sealing another tube. A move that lands on
- * exactly $1.00 is found before any longer setup, so one-move finishes win.
- */
-function fastestCompletion(
-  state: GameState,
-  lockTubes: boolean,
-): { from: number; to: number } | null {
-  const tubeTarget = goal(state);
-  const target = completeCount(state.tubes, tubeTarget) + 1;
-  const start = state.tubes;
-  const seen = new Set<string>([tubeKey(start)]);
-  const queue: { tubes: Coin[][]; first: { from: number; to: number } | null }[] = [
-    { tubes: start.map((tube) => tube.slice()), first: null },
-  ];
-  let nodes = 0;
-
-  while (queue.length > 0 && nodes < 20000) {
-    const current = queue.shift();
-    if (!current) break;
-    nodes += 1;
-    const width = current.tubes.length;
-    for (let from = 0; from < width; from++) {
-      for (let to = 0; to < width; to++) {
-        if (!canPlace(current.tubes, from, to, lockTubes, tubeTarget)) continue;
-        const tubes = placeCoin(current.tubes, from, to);
-        const first = current.first ?? { from, to };
-        if (completeCount(tubes, tubeTarget) >= target) return first;
-        const key = tubeKey(tubes);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        queue.push({ tubes, first });
-      }
+export function* searchHint(state: GameState, rules?: PlayRules): Generator<void, Hint | null> {
+  if (checkWin(state)) return null;
+  const target = goal(state);
+  const lockTubes = locksTubes(rules);
+  const plan = state.solution.slice(state.history.length);
+  if (plan.length > 0) {
+    let tubes = state.tubes;
+    // Check the whole suffix against the actual stacks, including resumed games.
+    for (const move of plan) {
+      if (tubes[move.from]?.at(-1)?.id !== move.coinId ||
+        !canPlace(tubes, move.from, move.to, lockTubes, target)) break;
+      tubes = placeCoin(tubes, move.from, move.to);
+    }
+    if (checkWin({ ...state, tubes })) {
+      return { type: "move", from: plan[0].from, to: plan[0].to };
     }
   }
 
-  return null;
+  const result = yield* searchSolution(state.tubes, target, lockTubes, 150_000);
+  if (result.type === "solved") {
+    const [next] = result.moves;
+    return next ? { type: "move", from: next[0], to: next[1] } : null;
+  }
+  if (result.type === "deadlock" && state.history.length > 0) return { type: "undo" };
+  return { type: "unavailable" };
 }
 
 export function getHint(state: GameState, rules?: PlayRules): Hint | null {
-  if (checkWin(state)) return null;
-  const step = fastestCompletion(state, locksTubes(rules));
-  if (step) return { type: "move", from: step.from, to: step.to };
-  if (state.history.length > 0) return { type: "undo" };
-  return null;
+  const search = searchHint(state, rules);
+  let result = search.next();
+  while (!result.done) result = search.next();
+  return result.value;
 }
 
 function shuffle<T>(items: readonly T[], rng: () => number): T[] {
@@ -414,7 +381,9 @@ function tryGenerate(
 
 export function generateLevel(seed: number, stake: Stake = "dollar"): { tubes: Coin[][]; solution: Move[] } {
   const normalized = seed >>> 0;
-  const rules = stakeRules(stake);
+  if (stake !== "dollar") {
+    return generateAdvancedLevel(normalized, stake);
+  }
   for (let attempt = 0; attempt < 80; attempt++) {
     const minMoves = attempt < 50 ? 14 : 8;
     const allowComplete = attempt >= 65;
@@ -425,12 +394,38 @@ export function generateLevel(seed: number, stake: Stake = "dollar"): { tubes: C
       attempt,
       minMoves,
       allowComplete,
-      rules.templates,
-      rules.target,
+      GROUP_TEMPLATES,
+      TARGET_CENTS,
     );
     if (level) return level;
   }
   throw new Error(`Unable to generate a level for seed ${normalized}`);
+}
+
+function generateAdvancedLevel(seed: number, stake: Exclude<Stake, "dollar">): { tubes: Coin[][]; solution: Move[] } {
+  const layouts = stake === "ten" ? TEN_LEVELS : HUNDRED_LEVELS;
+  const rng = mulberry32(seed);
+  const layout = layouts[Math.floor(rng() * layouts.length)];
+  const positions = shuffle(layout.tubes.map((_, index) => index), rng);
+  const scale = stakeTarget(stake) / TARGET_CENTS;
+  const tubes: Coin[][] = layout.tubes.map(() => []);
+  let serial = 0;
+  layout.tubes.forEach((tube, index) => {
+    tubes[positions[index]] = tube.map((value) => ({
+      id: `${seed.toString(16)}-${stake}-${serial++}`,
+      value: (value * scale) as Denomination,
+    }));
+  });
+
+  const working = tubes.map((tube) => tube.slice());
+  const solution = layout.solution.map(([source, destination]) => {
+    const from = positions[source];
+    const to = positions[destination];
+    const coin = working[from].pop()!;
+    working[to].push(coin);
+    return { from, to, coinId: coin.id, value: coin.value };
+  });
+  return { tubes, solution };
 }
 
 export function initializeGame(options: {
@@ -450,7 +445,6 @@ export function initializeGame(options: {
     seed = Math.floor(Math.random() * 0x100000000);
   }
 
-  const rules = stakeRules(options.stake);
   const level = generateLevel(seed, options.stake);
   return {
     tubes: cloneTubes(level.tubes),
@@ -461,6 +455,6 @@ export function initializeGame(options: {
     seed,
     mode: options.mode,
     dateKey: options.mode === "daily" ? dateKeyFromDate(date) : null,
-    target: rules.target,
+    target: stakeTarget(options.stake),
   };
 }

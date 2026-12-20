@@ -1,10 +1,10 @@
 import {
-  COIN_COUNT,
+  MAX_COIN_COUNT,
   DENOMS,
   HUNDRED_DENOMS,
   TARGET_CENTS,
   TEN_DENOMS,
-  TUBE_COUNT,
+  isSupportedBoardSize,
   isDenomination,
   type Coin,
   type GameMode,
@@ -12,6 +12,8 @@ import {
   type Move,
 } from "@/engine/types";
 import type { GameTier } from "@/lib/tiers";
+import { dateKeyFromDate } from "@/engine/rng";
+import { archiveDailyRun, findDailyRun, type DailyArchive } from "./daily-saves";
 
 const STORAGE_KEY = "make-a-dollar:v1";
 
@@ -31,6 +33,7 @@ interface SaveFile {
   practice: SavedRun | null;
   ten: TierSlot;
   hundred: TierSlot;
+  archive?: DailyArchive<SavedRun>;
 }
 
 function emptySlot(): TierSlot {
@@ -59,7 +62,7 @@ function isCoin(value: unknown): value is Coin {
 }
 
 function isTube(value: unknown): value is Coin[] {
-  return Array.isArray(value) && value.length <= COIN_COUNT && value.every(isCoin);
+  return Array.isArray(value) && value.length <= MAX_COIN_COUNT && value.every(isCoin);
 }
 
 function isMove(value: unknown): value is Move {
@@ -80,11 +83,11 @@ function isGameState(value: unknown): value is GameState {
   if (!value || typeof value !== "object") return false;
   const state = value as GameState;
   if (state.mode !== "daily" && state.mode !== "practice") return false;
-  if (!Array.isArray(state.tubes) || state.tubes.length !== TUBE_COUNT) return false;
-  if (!Array.isArray(state.initialTubes) || state.initialTubes.length !== TUBE_COUNT) return false;
+  if (!Array.isArray(state.tubes) || !Array.isArray(state.initialTubes)) return false;
+  if (state.tubes.length !== state.initialTubes.length) return false;
   if (!state.tubes.every(isTube) || !state.initialTubes.every(isTube)) return false;
-  if (state.tubes.flat().length !== COIN_COUNT) return false;
-  if (state.initialTubes.flat().length !== COIN_COUNT) return false;
+  const coinCount = state.initialTubes.flat().length;
+  if (!isSupportedBoardSize(state.target, state.tubes.length, coinCount) || state.tubes.flat().length !== coinCount) return false;
   if (!Array.isArray(state.history) || !state.history.every(isMove)) return false;
   if (!Array.isArray(state.solution) || !state.solution.every(isMove)) return false;
   if (!Number.isInteger(state.moves) || state.moves < 0) return false;
@@ -120,7 +123,8 @@ export function readRun(
   try {
     const parsed = JSON.parse(raw) as Partial<SaveFile> | null;
     if (!parsed || parsed.version !== 1) return null;
-    const run = tier === "dollar" ? parsed[mode] : parsed[tier]?.[mode];
+    const current = tier === "dollar" ? parsed[mode] : parsed[tier]?.[mode];
+    const run = mode === "daily" ? findDailyRun(current, parsed.archive, today, tier) : current;
     if (!run || typeof run !== "object") return null;
     if (typeof run.elapsedMs !== "number" || !Number.isFinite(run.elapsedMs) || run.elapsedMs < 0) {
       return null;
@@ -151,6 +155,7 @@ function readFile(): SaveFile {
       practice: parsed.practice ?? null,
       ten: readSlot(parsed.ten),
       hundred: readSlot(parsed.hundred),
+      archive: parsed.archive,
     };
   } catch {
     return emptyFile();
@@ -166,11 +171,29 @@ export function loadRun(mode: GameMode, today: string, tier: GameTier = "dollar"
   }
 }
 
+export function loadDailyRunForRecovery(tier: GameTier): SavedRun | null {
+  const file = readFile();
+  const saved = tier === "dollar" ? file.daily : file[tier].daily;
+  const dateKey = saved?.state?.dateKey;
+  return typeof dateKey === "string" ? loadRun("daily", dateKey, tier) : null;
+}
+
 export function saveRun(mode: GameMode, run: SavedRun, tier: GameTier = "dollar"): void {
   if (typeof window === "undefined") return;
   try {
     const file = readFile();
     const next: SaveFile = { ...file, version: 1 };
+    if (mode === "daily" && run.state.dateKey) {
+      const current = tier === "dollar" ? file.daily : file[tier].daily;
+      if (current?.state?.dateKey !== run.state.dateKey) {
+        if (run.state.dateKey !== dateKeyFromDate(new Date())) {
+          next.archive = archiveDailyRun(file.archive, run, tier);
+          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+          return;
+        }
+        next.archive = archiveDailyRun(file.archive, current, tier);
+      }
+    }
     if (tier === "dollar") {
       next[mode] = run;
     } else {

@@ -1,99 +1,84 @@
 "use client";
 
 import { useSyncExternalStore } from "react";
-
-export type CoinReward = "dollar" | "ten" | "hundred";
-
-export type CoinStats = {
-  coins: number;
-  tens: number;
-  hundreds: number;
-  claimed: string[];
-};
+import { EMPTY_STATS, parseCoinStats, recordDailyResult, recoverDailyResults, type CoinStats } from "./daily-results";
+import { loadDailyRunForRecovery, type SavedRun } from "./storage";
+import type { GameTier } from "./tiers";
 
 const STORAGE_KEY = "make-a-dollar:stats";
-const EMPTY: CoinStats = { coins: 0, tens: 0, hundreds: 0, claimed: [] };
-
-function countOf(value: unknown): number {
-  return typeof value === "number" && value >= 0 ? Math.floor(value) : 0;
-}
-
 const listeners = new Set<() => void>();
-let snapshot: CoinStats = EMPTY;
-let loaded = false;
+let snapshot = EMPTY_STATS;
+let storedRaw: string | null | undefined;
+let initialization: Promise<void> | undefined;
 
-export function claimCoin(stats: CoinStats, attemptId: string, reward: CoinReward = "dollar"): CoinStats {
-  if (!attemptId || stats.claimed.includes(attemptId)) return stats;
-  return {
-    coins: (stats.coins ?? 0) + (reward === "dollar" ? 1 : 0),
-    tens: (stats.tens ?? 0) + (reward === "ten" ? 1 : 0),
-    hundreds: (stats.hundreds ?? 0) + (reward === "hundred" ? 1 : 0),
-    claimed: [...stats.claimed, attemptId].slice(-200),
-  };
-}
-
-function readStored(): CoinStats {
+function refreshFromStorage(): void {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return EMPTY;
-    const parsed = JSON.parse(raw) as Partial<CoinStats>;
-    const claimed = Array.isArray(parsed.claimed)
-      ? parsed.claimed.filter((id): id is string => typeof id === "string" && id.length > 0).slice(-200)
-      : [];
-    return {
-      coins: countOf(parsed.coins),
-      tens: countOf(parsed.tens),
-      hundreds: countOf(parsed.hundreds),
-      claimed,
-    };
+    if (raw !== storedRaw) {
+      storedRaw = raw;
+      snapshot = parseCoinStats(raw);
+    }
   } catch {
-    return EMPTY;
+    // Keep the in-memory balance if browser storage is unavailable.
   }
-}
-
-function ensureLoaded(): void {
-  if (loaded || typeof window === "undefined") return;
-  loaded = true;
-  snapshot = readStored();
 }
 
 function publish(next: CoinStats): void {
   snapshot = next;
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    const raw = JSON.stringify(next);
+    localStorage.setItem(STORAGE_KEY, raw);
+    storedRaw = raw;
   } catch {
-    // The count still updates for this visit when storage is blocked.
+    // The current session can still track rewards and best results.
   }
   listeners.forEach((listener) => listener());
 }
 
+async function withStatsLock<T>(operation: () => T): Promise<T> {
+  if (navigator.locks) return navigator.locks.request(STORAGE_KEY, operation);
+  return operation();
+}
+
+export function initializeDailyStats(): Promise<void> {
+  initialization ??= withStatsLock(() => {
+    refreshFromStorage();
+    const recovered = recoverDailyResults(snapshot, loadDailyRunForRecovery);
+    if (recovered !== snapshot) publish(recovered);
+  });
+  return initialization;
+}
+
+export async function recordDailyVictory(run: SavedRun, tier: GameTier): Promise<boolean> {
+  await initializeDailyStats();
+  return withStatsLock(() => {
+    refreshFromStorage();
+    const result = recordDailyResult(snapshot, run, tier);
+    if (result.stats !== snapshot) publish(result.stats);
+    return result.earned;
+  });
+}
+
 function subscribe(listener: () => void): () => void {
-  ensureLoaded();
   listeners.add(listener);
-  return () => listeners.delete(listener);
+  function onStorage(event: StorageEvent) {
+    if (event.key === STORAGE_KEY || event.key === null) {
+      refreshFromStorage();
+      listener();
+    }
+  }
+  window.addEventListener("storage", onStorage);
+  return () => {
+    listeners.delete(listener);
+    window.removeEventListener("storage", onStorage);
+  };
 }
 
 function getSnapshot(): CoinStats {
-  ensureLoaded();
+  if (storedRaw === undefined) refreshFromStorage();
   return snapshot;
 }
 
-export function awardCoin(attemptId: string, reward: CoinReward = "dollar"): void {
-  ensureLoaded();
-  const next = claimCoin(snapshot, attemptId, reward);
-  if (next === snapshot) return;
-  publish(next);
-}
-
-export function useCoins(): number {
-  return useSyncExternalStore(subscribe, () => getSnapshot().coins, () => 0);
-}
-
 export function useCoinStats(): CoinStats {
-  return useSyncExternalStore(subscribe, getSnapshot, () => EMPTY);
-}
-
-export function createAttemptId(): string {
-  if (typeof crypto !== "undefined" && "randomUUID" in crypto) return crypto.randomUUID();
-  return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  return useSyncExternalStore(subscribe, getSnapshot, () => EMPTY_STATS);
 }

@@ -7,11 +7,15 @@ import {
   getTubeValue,
   initializeGame,
   isTubeComplete,
+  minimumMoveCount,
   moveCoin,
   restartGame,
   undoMove,
 } from "./engine";
+import { HUNDRED_LEVELS, TEN_LEVELS } from "./advanced-levels";
 import { dateKeyFromDate, seedFromDate } from "./rng";
+import { searchSolution, shortestSolution } from "./solver";
+import { TUTORIAL_STEPS, tutorialAfterTap } from "./tutorial";
 import {
   DENOMS,
   HUNDRED_DENOMS,
@@ -25,6 +29,23 @@ import {
 } from "./types";
 
 const TEMPLATES = new Set(["5,20,25,50", "10,20,20,50", "25,25,25,25"]);
+
+describe("two-step tutorial", () => {
+  it("requires lifting the quarter before placing it in the 75¢ tube", () => {
+    expect(TUTORIAL_STEPS.lift.tubes.map(getTubeValue)).toEqual([25, 75]);
+    expect(tutorialAfterTap("lift", 1)).toBe("lift");
+    const lifted = tutorialAfterTap("lift", 0);
+    expect(lifted).toBe("place");
+    expect(TUTORIAL_STEPS[lifted].selected).toBe(0);
+    expect(tutorialAfterTap(lifted, 0)).toBe("place");
+
+    const completed = tutorialAfterTap(lifted, 1);
+    expect(completed).toBe("complete");
+    expect(TUTORIAL_STEPS[completed].tubes.map(getTubeValue)).toEqual([0, 100]);
+    expect(isTubeComplete(TUTORIAL_STEPS[completed].tubes[1])).toBe(true);
+    expect(tutorialAfterTap(completed, 1)).toBe("complete");
+  });
+});
 
 function coin(id: string, value: Denomination): Coin {
   return { id, value };
@@ -44,6 +65,64 @@ function stateFrom(rows: Denomination[][]): GameState {
     dateKey: null,
   };
 }
+
+describe("hints from the current board", () => {
+  function followHints(state: GameState, lockTubes: boolean) {
+    const rules = { lockTubes };
+    for (let step = 0; step < 40 && !checkWin(state); step += 1) {
+      const hint = getHint(state, rules);
+      if (hint?.type !== "move") throw new Error(`Expected a move, got ${hint?.type}`);
+      const move = moveCoin(state, hint.from, hint.to, rules);
+      if (!move.ok) throw new Error(`Illegal hint: ${move.reason}`);
+      state = move.state;
+    }
+    expect(checkWin(state)).toBe(true);
+  }
+
+  it.each([
+    { stake: "ten", salt: 10, detours: [[0, 5], [4, 1]], next: { from: 5, to: 3 } },
+    { stake: "hundred", salt: 100, detours: [[1, 0]], next: { from: 4, to: 3 } },
+  ] as const)("replans after a legal detour in the $stake daily", ({ stake, salt, detours, next }) => {
+    const start = initializeGame({ mode: "daily", stake, salt, date: new Date(2026, 11, 20) });
+    let position = start;
+    for (const [from, to] of detours) {
+      const detour = moveCoin(position, from, to);
+      if (!detour.ok) throw new Error(`Illegal detour: ${detour.reason}`);
+      position = detour.state;
+    }
+    expect(start.solution[detours.length]).not.toMatchObject(next);
+    expect(getHint(position)).toEqual({ type: "move", ...next });
+    followHints(position, true);
+    followHints(position, false);
+  });
+
+  it.each([
+    {
+      target: 1000, from: 4, to: 5,
+      rows: [[5,50,5], [10,50], [10,50], [10,50], [10,50,5], [10,10,10,10,10,20,20,5]],
+    },
+    {
+      target: 10_000, from: 4, to: 1,
+      rows: [[10,10,10,10,10,25,25], [10,10,10,20,20,25], [10,50,5], [5,10,50], [5,5,10,50,5]],
+    },
+  ])("recognizes a locked $target-cent deadlock even when moves remain", ({ target, from, to, rows }) => {
+    const start = { ...stateFrom(rows.map((row) => row.map((value) => value * target / 100 as Denomination))), target };
+    const trap = moveCoin(start, from, to);
+    if (!trap.ok) throw new Error(`Illegal move into fixture: ${trap.reason}`);
+    expect(trap.state.tubes.some((_, a) => trap.state.tubes.some((_, b) => canMove(trap.state, a, b)))).toBe(true);
+    expect(getHint(trap.state)).toEqual({ type: "undo" });
+    followHints(undoMove(trap.state), true);
+    followHints(trap.state, false);
+  });
+
+  it("keeps search budget exhaustion separate from a deadlock", () => {
+    const state = initializeGame({ mode: "practice", stake: "hundred", seed: 1 });
+    expect(searchSolution(state.tubes, state.target!, true, 0).next()).toEqual({
+      done: true,
+      value: { type: "unavailable" },
+    });
+  });
+});
 
 function multiset(state: GameState): string {
   return state.tubes
@@ -194,6 +273,52 @@ describe("movement", () => {
 describe("level generation", () => {
   const fixedDate = new Date(2026, 10, 23, 21, 5);
 
+  it("verifies every advanced layout and its shortest solution", () => {
+    for (const spec of [
+      { layouts: TEN_LEVELS, tubes: 6, coins: 20, minHeight: 6, minMoves: 8, maxMoves: 9 },
+      { layouts: HUNDRED_LEVELS, tubes: 5, coins: 24, minHeight: 7, minMoves: 10, maxMoves: 11 },
+    ]) {
+      for (const layout of spec.layouts) {
+        const state = stateFrom(layout.tubes.map((tube) => [...tube]));
+        expect(state.tubes).toHaveLength(spec.tubes);
+        expect(state.tubes.flat()).toHaveLength(spec.coins);
+        expect(state.tubes.every((tube) => getTubeValue(tube) < TARGET_CENTS)).toBe(true);
+        expect(Math.max(...state.tubes.map((tube) => tube.length))).toBeGreaterThanOrEqual(spec.minHeight);
+        if (spec.tubes === 5) expect(state.tubes.every((tube) => tube.length > 0)).toBe(true);
+        expect(layout.solution.length).toBeGreaterThanOrEqual(spec.minMoves);
+        expect(layout.solution.length).toBeLessThanOrEqual(spec.maxMoves);
+        expect(shortestSolution(state.tubes, TARGET_CENTS)?.length).toBe(layout.solution.length);
+        let cursor = state;
+        for (const [from, to] of layout.solution) {
+          const moved = moveCoin(cursor, from, to);
+          expect(moved.ok).toBe(true);
+          cursor = moved.state;
+        }
+        expect(checkWin(cursor)).toBe(true);
+      }
+    }
+  });
+
+  it("keeps daily and practice permutations solvable in both advanced tiers", () => {
+    for (const stake of ["ten", "hundred"] as const) {
+      for (let seed = 0; seed < 128; seed += 1) {
+        for (const mode of ["daily", "practice"] as const) {
+          const state = initializeGame({ stake, mode, seed, date: new Date(2026, 0, seed + 1) });
+          expect(minimumMoveCount(state)).toBe(state.solution.length);
+          let cursor = state;
+          for (const move of state.solution) {
+            expect(getHint(cursor)).toEqual({ type: "move", from: move.from, to: move.to });
+            expect(cursor.tubes[move.from].at(-1)?.id).toBe(move.coinId);
+            const moved = moveCoin(cursor, move.from, move.to);
+            expect(moved.ok).toBe(true);
+            cursor = moved.state;
+          }
+          expect(checkWin(cursor)).toBe(true);
+        }
+      }
+    }
+  });
+
   it("builds a deterministic daily puzzle from the local calendar date", () => {
     expect(dateKeyFromDate(fixedDate)).toBe("2026-11-23");
     expect(seedFromDate(fixedDate)).toBe(seedFromDate(new Date(2026, 10, 23, 8)));
@@ -329,7 +454,7 @@ describe("level generation", () => {
     expect(result.state.tubes.filter((tube) => isTubeComplete(tube))).toHaveLength(2);
   });
 
-  it("finishes by always hinting the fastest tube to seal", () => {
+  it("finishes generated dollar boards by following hints", () => {
     for (const seed of [1, 2, 3, 7, 11, 19]) {
       let state = initializeGame({ mode: "practice", seed });
       let guard = 0;

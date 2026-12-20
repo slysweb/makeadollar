@@ -6,29 +6,34 @@ import { LayoutGroup } from "framer-motion";
 import {
   canMove,
   checkWin,
-  getHint,
   getTubeValue,
   initializeGame,
   isTubeComplete,
+  minimumMoveCount,
   moveCoin,
   rejectionFor,
   restartGame,
   undoMove,
 } from "@/engine/engine";
-import type { GameMode, GameState, Hint, MoveRejection } from "@/engine/types";
+import type { GameMode, GameState, MoveRejection } from "@/engine/types";
 import { dateKeyFromDate } from "@/engine/rng";
 import { formatCents, formatCoin, formatDateKey, formatDuration, formatTubeMark } from "@/lib/format";
 import { loadRun, saveRun } from "@/lib/storage";
-import { awardCoin, createAttemptId, useCoinStats, type CoinReward } from "@/lib/stats";
+import { getDailyBest } from "@/lib/daily-results";
+import { dailyChallengeAppUrl, dailyDate, type DailyChallenge } from "@/lib/daily-challenge";
+import { initializeDailyStats, recordDailyVictory, useCoinStats } from "@/lib/stats";
 import { GAME_TIERS, tierById, type GameTier } from "@/lib/tiers";
 import { useSettings } from "@/lib/settings";
 import { playCoinSound } from "@/lib/sound";
+import { useBoardHint } from "@/lib/use-board-hint";
 import { DollarCoin } from "./DollarCoin";
 import { Tube } from "./Tube";
 import { SettingsButton } from "./SettingsButton";
+import { Tutorial } from "./Tutorial";
 import { VictoryOverlay } from "./VictoryOverlay";
 
 const MOVE_LOCK_MS = 360;
+const TUTORIAL_KEY = "make-a-dollar:tutorial";
 
 function rejectionText(reason: MoveRejection, tubeNumber: number, goal: string): string {
   switch (reason) {
@@ -51,60 +56,80 @@ function canPick(state: GameState, index: number, lockTubes: boolean): boolean {
   return lockTubes ? !isTubeComplete(tube, state.target ?? 100) : true;
 }
 
-function useClientReady(): boolean {
-  return useSyncExternalStore(
-    () => () => {},
-    () => true,
-    () => false,
-  );
+function subscribeToTutorial(onChange: () => void): () => void {
+  window.addEventListener("storage", onChange);
+  return () => window.removeEventListener("storage", onChange);
 }
 
-export function GameScreen({ mode }: { mode: GameMode }) {
-  const ready = useClientReady();
+function readTutorial(): boolean {
+  try {
+    return window.localStorage.getItem(TUTORIAL_KEY) === "complete";
+  } catch {
+    return false;
+  }
+}
+
+export function GameScreen({ mode, challenge = null }: { mode: GameMode; challenge?: DailyChallenge | null }) {
+  const tutorialDone = useSyncExternalStore<boolean | null>(subscribeToTutorial, readTutorial, () => null);
+  const [dismissed, setDismissed] = useState(false);
+
+  if (tutorialDone === null) {
+    return <main className="grid min-h-dvh place-items-center text-sm text-[#7d6b58]">Shuffling coins…</main>;
+  }
+  if (!challenge && !tutorialDone && !dismissed) {
+    return (
+      <Tutorial onFinish={() => {
+        setDismissed(true);
+        try {
+          window.localStorage.setItem(TUTORIAL_KEY, "complete");
+        } catch {
+          // Restricted storage still allows play in this screen.
+        }
+      }} />
+    );
+  }
+  return <GameBoard mode={mode} challenge={challenge} />;
+}
+
+function GameBoard({ mode, challenge }: { mode: GameMode; challenge: DailyChallenge | null }) {
   const [state, setState] = useState<GameState | null>(null);
   const [elapsed, setElapsed] = useState(0);
   const [clockSeed, setClockSeed] = useState(0);
-  const [tier, setTier] = useState<GameTier>("dollar");
+  const [tier, setTier] = useState<GameTier>(challenge?.tier ?? "dollar");
   const [bootedKey, setBootedKey] = useState<string | null>(null);
   const [selected, setSelected] = useState<number | null>(null);
-  const [hint, setHint] = useState<Hint | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
   const [shakes, setShakes] = useState<number[]>(() => Array.from({ length: 6 }, () => 0));
   const [armRestart, setArmRestart] = useState(false);
   const [failed, setFailed] = useState(false);
-  const [runId, setRunId] = useState(0);
-  const [started, setStarted] = useState(false);
-  const [attempt, setAttempt] = useState<{ id: string; claimed: boolean } | null>(null);
+  const [clockStartedAt, setClockStartedAt] = useState<number | null>(null);
   const [justEarned, setJustEarned] = useState(false);
   const settings = useSettings();
   const stats = useCoinStats();
   const coins = stats.coins;
   const rules = { lockTubes: settings.lockTubes };
-  const banked = useRef(0);
-  const seededKey = useRef<string | null>(null);
-  const clockEpoch = useRef(0);
-  const resetTimer = useRef(false);
+  const { clearHint, hint, hintText, pending, requestHint } = useBoardHint(state, rules.lockTubes);
   const lock = useRef(false);
+  const finishing = useRef(false);
   const lockTimer = useRef<number | null>(null);
 
   const bootKey = `${mode}:${tier}`;
-  if (ready && bootedKey !== bootKey) {
+  if (bootedKey !== bootKey) {
     const spec = tierById(tier);
     try {
-      const today = dateKeyFromDate(new Date());
-      const saved = loadRun(mode, today, tier);
+      const date = (challenge && dailyDate(challenge.dateKey)) || new Date();
+      const saved = loadRun(mode, dateKeyFromDate(date), tier);
       const start = saved?.elapsedMs ?? 0;
       const next =
         saved?.state ??
-        initializeGame({ mode, date: new Date(), salt: spec.salt, stake: spec.stake });
+        initializeGame({ mode, date, salt: spec.salt, stake: spec.stake });
       setClockSeed(start);
       setElapsed(start);
-      setAttempt({ id: createAttemptId(), claimed: Boolean(saved && checkWin(next)) });
       setState(next);
       setFailed(false);
-      setStarted(false);
+      setClockStartedAt(null);
       setSelected(null);
-      setHint(null);
+      clearHint();
       setBanner(null);
       setArmRestart(false);
       setJustEarned(false);
@@ -115,63 +140,28 @@ export function GameScreen({ mode }: { mode: GameMode }) {
     setBootedKey(bootKey);
   }
 
-  const booted = ready && bootedKey === bootKey;
+  const booted = bootedKey === bootKey;
   const spec = tierById(tier);
-  const locked = coins < spec.unlock;
+  const locked = coins < spec.unlock && challenge?.tier !== tier;
+  const archived = !!challenge && challenge.dateKey !== dateKeyFromDate(new Date());
   const won = state ? checkWin(state) : false;
-  if (won && !locked && attempt && !attempt.claimed) {
-    const id = attempt.id;
-    setAttempt({ id, claimed: true });
-    if (mode === "daily") {
-      setJustEarned(true);
-      const reward: CoinReward = tier === "ten" ? "ten" : tier === "hundred" ? "hundred" : "dollar";
-      queueMicrotask(() => awardCoin(id, reward));
-    }
-  }
-
-  const playing = Boolean(booted && state && !won && !failed && !locked);
-  const timing = playing && started;
 
   useEffect(() => {
-    if (!booted) return;
-    const epoch = clockEpoch.current;
-    const key = `${mode}:${tier}`;
-    if (resetTimer.current) {
-      resetTimer.current = false;
-      banked.current = 0;
-      seededKey.current = key;
-    } else if (seededKey.current !== key) {
-      banked.current = clockSeed;
-      seededKey.current = key;
-    }
-    if (!timing) return;
-    const startedAt = Date.now();
+    if (!booted || failed || locked || won || clockStartedAt === null) return;
     const id = window.setInterval(() => {
-      setElapsed(banked.current + Date.now() - startedAt);
+      setElapsed(clockSeed + performance.now() - clockStartedAt);
     }, 250);
-    return () => {
-      window.clearInterval(id);
-      if (clockEpoch.current !== epoch) return;
-      if (resetTimer.current) {
-        banked.current = 0;
-        return;
-      }
-      const next = banked.current + Date.now() - startedAt;
-      banked.current = next;
-      setElapsed(next);
-    };
-  }, [booted, timing, runId, clockSeed, mode, tier]);
+    return () => window.clearInterval(id);
+  }, [booted, clockSeed, clockStartedAt, failed, locked, won]);
 
   useEffect(() => {
     if (!booted || !state) return;
-    saveRun(mode, { state, elapsedMs: elapsed }, tier);
+    let stale = false;
+    void initializeDailyStats().then(() => {
+      if (!stale && !finishing.current) saveRun(mode, { state, elapsedMs: elapsed }, tier);
+    });
+    return () => { stale = true; };
   }, [booted, state, elapsed, mode, tier]);
-
-  useEffect(() => {
-    if (!hint) return;
-    const id = window.setTimeout(() => setHint(null), 3600);
-    return () => window.clearTimeout(id);
-  }, [hint]);
 
   useEffect(() => {
     if (!armRestart) return;
@@ -199,20 +189,17 @@ export function GameScreen({ mode }: { mode: GameMode }) {
   }
 
   function clearGuides() {
-    setHint(null);
+    clearHint();
     setBanner(null);
     setArmRestart(false);
   }
 
   function selectTier(next: GameTier) {
-    if (next === tier) return;
-    clockEpoch.current += 1;
-    seededKey.current = null;
+    if (next === tier || finishing.current) return;
     if (lockTimer.current !== null) window.clearTimeout(lockTimer.current);
     lock.current = false;
-    setStarted(false);
     setSelected(null);
-    setHint(null);
+    clearHint();
     setBanner(null);
     setArmRestart(false);
     setJustEarned(false);
@@ -222,33 +209,17 @@ export function GameScreen({ mode }: { mode: GameMode }) {
   function beginRun(next: GameState) {
     if (lockTimer.current !== null) window.clearTimeout(lockTimer.current);
     lock.current = false;
-    resetTimer.current = true;
-    banked.current = 0;
     setClockSeed(0);
     setElapsed(0);
-    setRunId((value) => value + 1);
+    setClockStartedAt(null);
     setSelected(null);
     clearGuides();
-    setAttempt({ id: createAttemptId(), claimed: false });
     setJustEarned(false);
-    setStarted(true);
     setState(next);
   }
 
-  function onStart() {
-    if (!state || won || started || locked) return;
-    setStarted(true);
-    setBanner(null);
-    setArmRestart(false);
-  }
-
-  function onTube(index: number) {
-    if (!state || lock.current || won || locked) return;
-    if (!started) {
-      setBanner("Tap Start to begin.");
-      return;
-    }
-    setHint(null);
+  async function onTube(index: number, pressedAt: number) {
+    if (!state || lock.current || finishing.current || won || locked) return;
     setArmRestart(false);
 
     if (selected === null) {
@@ -263,6 +234,7 @@ export function GameScreen({ mode }: { mode: GameMode }) {
         );
         return;
       }
+      if (pending || (hint?.type === "move" && index !== hint.from)) clearHint();
       setSelected(index);
       return;
     }
@@ -286,17 +258,36 @@ export function GameScreen({ mode }: { mode: GameMode }) {
       shake(index);
       return;
     }
-    if (settings.sound) {
-      const finished = isTubeComplete(result.state.tubes[index] ?? [], state.target ?? 100);
-      playCoinSound(finished ? "complete" : "move");
-    }
+    const next = result.state;
+    clearHint();
     holdMoves();
     setSelected(null);
-    setState(result.state);
+    if (checkWin(next)) {
+      const elapsedMs = clockSeed + pressedAt - (clockStartedAt ?? pressedAt);
+      setClockStartedAt(null);
+      if (mode === "daily" && !archived) {
+        finishing.current = true;
+        try {
+          const run = { state: next, elapsedMs };
+          setJustEarned(await recordDailyVictory(run, tier));
+          saveRun(mode, run, tier);
+        } finally {
+          finishing.current = false;
+        }
+      }
+      setElapsed(elapsedMs);
+    } else if (clockStartedAt === null) {
+      setClockStartedAt(pressedAt);
+    }
+    if (settings.sound) {
+      const finished = isTubeComplete(next.tubes[index] ?? [], state.target ?? 100);
+      playCoinSound(finished ? "complete" : "move");
+    }
+    setState(next);
   }
 
   function onUndo() {
-    if (!state || locked || !started || lock.current || won || state.history.length === 0) return;
+    if (!state || locked || lock.current || finishing.current || won || state.history.length === 0) return;
     clearGuides();
     holdMoves();
     setSelected(null);
@@ -305,8 +296,9 @@ export function GameScreen({ mode }: { mode: GameMode }) {
   }
 
   function onRestart() {
-    if (!state || won || locked) return;
+    if (!state || finishing.current || won || locked) return;
     if (!armRestart) {
+      clearHint();
       setArmRestart(true);
       setBanner(null);
       return;
@@ -315,11 +307,11 @@ export function GameScreen({ mode }: { mode: GameMode }) {
   }
 
   function onHint() {
-    if (!state || locked || !started || lock.current || won) return;
-    const next = getHint(state, rules);
-    setHint(next);
-    setBanner(next ? null : "No hint from here. Restart to get back on a known path.");
+    if (!state || locked || lock.current || finishing.current || won) return;
+    setSelected(null);
+    setBanner(null);
     setArmRestart(false);
+    requestHint();
   }
 
   if (!booted || !state) {
@@ -337,21 +329,17 @@ export function GameScreen({ mode }: { mode: GameMode }) {
 
   const goalCents = state.target ?? spec.target;
   const goalLabel = formatCents(goalCents);
+  const minimumMoves = minimumMoveCount(state);
+  const tubeColumns = state.tubes.length === 5 ? "grid-cols-5" : "grid-cols-6";
   const done = state.tubes.filter((tube) => isTubeComplete(tube, goalCents)).length;
-  const dateLabel = state.dateKey ? formatDateKey(state.dateKey) : null;
+  const dateLabel = state.dateKey ? (challenge ? state.dateKey : formatDateKey(state.dateKey)) : null;
   const picked = selected !== null ? state.tubes[selected]?.at(-1) : undefined;
-  const hintText =
-    hint?.type === "undo"
-      ? "Hint: undo the last move."
-      : hint?.type === "move"
-        ? `Hint: move tube ${hint.from + 1} to tube ${hint.to + 1}.`
-        : banner;
-  const waiting = !started && !won && !locked;
   const unlockText = locked ? `${spec.unlock} coins to unlock.` : null;
   const status =
     unlockText ??
     banner ??
-    (waiting ? "Tap Start to begin." : picked ? `Holding ${formatCoin(picked.value)}` : hintText);
+    hintText ??
+    (picked ? `Holding ${formatCoin(picked.value)}` : null);
 
   return (
     <main className="relative mx-auto flex min-h-dvh w-full max-w-md flex-col px-3 pt-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
@@ -359,8 +347,16 @@ export function GameScreen({ mode }: { mode: GameMode }) {
         <div>
           <p className="font-serif text-xl leading-none text-[#2c241c]">{spec.label}</p>
           <p className="mt-1 text-sm text-[#7d6b58]">
-            {mode === "daily" ? `Daily${dateLabel ? ` · ${dateLabel}` : ""}` : "Practice"}
+            {mode === "daily" ? `${archived ? "Daily replay" : "Daily"}${dateLabel ? ` · ${dateLabel}` : ""}` : "Practice"}
           </p>
+          {challenge?.tier === tier ? (
+            <a className="mt-1 inline-block text-xs text-[#8c6424] underline" href={dailyChallengeAppUrl(challenge)}>
+              Open in app
+            </a>
+          ) : null}
+          {minimumMoves !== null && !locked ? (
+            <p className="mt-1 text-xs text-[#7d6b58]">Minimum moves: {minimumMoves}</p>
+          ) : null}
           <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-[#8c6424]">
             <span className="flex items-center gap-1.5">
               <span className="h-5 w-5" aria-hidden="true">
@@ -428,7 +424,7 @@ export function GameScreen({ mode }: { mode: GameMode }) {
       </p>
 
       <section className="mt-2 rounded-[1.8rem] bg-[#efe4d2] px-2 py-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.65)]">
-        <div className="mb-1 grid h-4 grid-cols-6 gap-1.5">
+        <div className={`mb-1 grid h-4 gap-1.5 ${tubeColumns}`}>
           {state.tubes.map((tube, index) => (
             <p
               key={`mark-${index}`}
@@ -439,7 +435,7 @@ export function GameScreen({ mode }: { mode: GameMode }) {
           ))}
         </div>
         <LayoutGroup>
-          <div className="grid h-[min(40dvh,320px)] grid-cols-6 items-stretch gap-1.5">
+          <div className={`grid items-stretch gap-1.5 ${tubeColumns} ${minimumMoves === null ? "h-[min(40dvh,320px)]" : "h-[min(49dvh,370px)]"}`}>
             {state.tubes.map((tube, index) => (
               <Tube
                 key={index}
@@ -449,7 +445,7 @@ export function GameScreen({ mode }: { mode: GameMode }) {
                 hintFrom={hint?.type === "move" && hint.from === index}
                 hintTo={hint?.type === "move" && hint.to === index}
                 shakeSignal={shakes[index] ?? 0}
-                onPress={() => onTube(index)}
+                onPress={() => void onTube(index, performance.now())}
                 target={goalCents}
               />
             ))}
@@ -457,21 +453,11 @@ export function GameScreen({ mode }: { mode: GameMode }) {
         </LayoutGroup>
       </section>
 
-      {waiting ? (
-        <button
-          type="button"
-          onClick={onStart}
-          className="mt-4 h-12 rounded-full bg-[#8c6424] text-sm font-medium text-[#fffaf2]"
-        >
-          Start
-        </button>
-      ) : null}
-
-      <div className={`${waiting ? "mt-2" : "mt-4"} grid grid-cols-3 gap-2`}>
+      <div className="mt-4 grid grid-cols-3 gap-2">
         <button
           type="button"
           onClick={onUndo}
-          disabled={locked || !started || state.history.length === 0}
+          disabled={locked || won || state.history.length === 0}
           className={`h-12 rounded-full border text-sm font-medium ${
             hint?.type === "undo"
               ? "border-[#b8893d] bg-[#f8efd8]"
@@ -483,7 +469,7 @@ export function GameScreen({ mode }: { mode: GameMode }) {
         <button
           type="button"
           onClick={onHint}
-          disabled={locked || !started}
+          disabled={locked || won || pending}
           className="h-12 rounded-full border border-[#e4d8c6] bg-white/80 text-sm font-medium disabled:opacity-40"
         >
           Hint
@@ -506,10 +492,11 @@ export function GameScreen({ mode }: { mode: GameMode }) {
           moves={state.moves}
           elapsedMs={elapsed}
           dateKey={state.dateKey}
+          archived={archived}
           justEarned={justEarned}
-          title={spec.label}
           goalLabel={goalLabel}
-          reward={tier === "ten" ? "ten" : tier === "hundred" ? "hundred" : "dollar"}
+          reward={tier}
+          dailyBest={getDailyBest(stats, state.dateKey, tier)}
           onReplay={() => beginRun(restartGame(state))}
           onNextPractice={() =>
             beginRun(

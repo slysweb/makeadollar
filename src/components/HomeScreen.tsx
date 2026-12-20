@@ -2,6 +2,7 @@ import Link from "next/link";
 import { CoinStats } from "./CoinStats";
 import { DollarCoin } from "./DollarCoin";
 import { SettingsButton } from "./SettingsButton";
+import { SiteFooter } from "./SiteFooter";
 
 export function HomeScreen() {
   return (
@@ -39,13 +40,14 @@ export function HomeScreen() {
           <li>Tap a tube to lift its top coin, then tap another tube to set it down.</li>
           <li>A tube can hold any number of coins. The total cannot go over $1.00.</li>
           <li>A tube shows $1 at exactly $1.00. Locking, on by default, keeps those coins in place.</li>
-          <li>You win when every tube, other than the two empty ones used for moving, holds exactly $1.00.</li>
+          <li>Fill four tubes to the goal and leave the remaining tubes empty.</li>
           <li>
-            Win 10 coins to unlock Make 10 Dollar, and 100 coins to unlock Make 100 Dollar. Both play like
-            Make a Dollar. The only difference is that each tube must total exactly $10.00 or $100.00.
+            Win 10 coins to unlock the deeper stacks in Make 10 Dollar. Win 100 coins to unlock Make 100 Dollar,
+            which uses five tubes and starts with every tube occupied.
           </li>
         </ol>
       </section>
+      <SiteFooter />
     </main>
   );
 }

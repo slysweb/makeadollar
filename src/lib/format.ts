@@ -1,4 +1,6 @@
 import type { GameMode } from "@/engine/types";
+import { dailyChallengeUrl, readDailyChallenge } from "./daily-challenge";
+import { tierById, type GameTier } from "./tiers";
 
 export function formatCoin(cents: number): string {
   if (cents < 100) return `${cents}¢`;
@@ -36,19 +38,26 @@ export function formatDateKey(dateKey: string): string {
   });
 }
 
-export function shareMessage(input: {
+export function shareResult(input: {
   mode: GameMode;
   dateKey: string | null;
   moves: number;
   elapsedMs: number;
-  title?: string;
-}): string {
-  const title = input.title ?? "Make a Dollar";
+  tier: GameTier;
+}) {
+  const title = tierById(input.tier).label;
   const time = formatDuration(input.elapsedMs);
   const moves = `${input.moves} ${input.moves === 1 ? "move" : "moves"}`;
   const stats = `Solved in ${moves} · ${time}`;
-  if (input.mode === "daily" && input.dateKey) {
-    return `${title} · ${formatDateKey(input.dateKey)}\n${stats}`;
-  }
-  return `${title} · Practice\n${stats}`;
+  const challenge = input.mode === "daily" ? readDailyChallenge(input.dateKey, input.tier) : null;
+  if (!challenge) return { title, text: `${title} · Practice\n${stats}` };
+  return {
+    title: "Make a Dollar Daily Challenge",
+    text: `Make a Dollar · Daily Challenge · ${challenge.dateKey} · ${formatCoin(tierById(input.tier).target)}\n${stats}`,
+    url: dailyChallengeUrl(challenge),
+  };
+}
+
+export function shareMessage(result: ReturnType<typeof shareResult>): string {
+  return result.url ? `${result.text}\n${result.url}` : result.text;
 }
