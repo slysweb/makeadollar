@@ -4,19 +4,29 @@ import { InfoPage } from "@/components/InfoPage";
 
 export const metadata: Metadata = {
   title: "Privacy Policy · Make a Dollar",
-  description: "How the Make a Dollar website stores progress and handles data when you play or share.",
+  description: "How Make a Dollar handles progress and sharing on the website and in the Android app.",
 };
 
 export default function PrivacyPage() {
   return (
     <InfoPage title="Privacy Policy">
-      <p>Last updated December 20, 2026. This policy covers the Make a Dollar website.</p>
+      <p>Last updated December 21, 2026. This policy covers the Make a Dollar website and Android app, made by Sly Liu.</p>
       <section>
         <h2>Game data in your browser</h2>
         <p>
           You can play without an account. The game uses browser local storage to remember your progress, tutorial
           status, settings, coin totals, and daily records. Those records stay in your browser and do not sync across
           devices. You can remove them by clearing site data for Make a Dollar in your browser. This also resets your progress.
+        </p>
+      </section>
+      <section>
+        <h2>Android app data</h2>
+        <p>
+          The app saves progress, tutorial status, settings, coin totals, and daily records in its private storage
+          on your device. Make a Dollar does not require an account or send your saved game to the developer. The
+          app does not use ads or analytics. Android may back up the app&apos;s data under your device backup settings.
+          To delete the on-device copy, clear the app&apos;s storage in Android Settings. Manage any system backup
+          separately in your Android backup settings.
         </p>
       </section>
       <section>
